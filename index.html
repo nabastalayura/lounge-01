@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI Avatar 3D</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; overflow:hidden; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: radial-gradient(1200px 800px at 50% 0%, #2a3350 0%, #131722 55%, #0a0c12 100%); color:#eaeefb; }
+  #c { position:fixed; inset:0; display:block; touch-action:none; }
+  #hud { position:fixed; left:0; right:0; bottom:0; padding:10px 12px calc(10px + env(safe-area-inset-bottom)) 12px;
+    display:flex; flex-direction:column; gap:8px; }
+  #log { min-height:38px; max-height:26vh; overflow-y:auto; font-size:14px; line-height:1.35; padding:8px 10px;
+    background:rgba(10,14,22,.62); border:1px solid rgba(255,255,255,.09); border-radius:12px; backdrop-filter: blur(6px); }
+  #log b { color:#8ef0c8; font-weight:600; }
+  .row { display:flex; gap:8px; }
+  input { flex:1; min-height:46px; padding:0 14px; font-size:16px; color:#eaeefb; background:rgba(20,26,38,.9);
+    border:1px solid rgba(255,255,255,.12); border-radius:12px; outline:none; }
+  button { min-height:46px; min-width:46px; padding:0 16px; font-size:15px; font-weight:600; color:#0b1016;
+    background:linear-gradient(#9df3cf,#5fd7ab); border:0; border-radius:12px; }
+  button:active { transform: scale(.97); }
+  #err { position:fixed; top:10px; left:12px; right:12px; padding:10px; font-size:13px; color:#ffd9d9;
+    background:rgba(120,20,20,.85); border-radius:10px; display:none; white-space:pre-wrap; }
+  #badge { position:fixed; top:10px; left:12px; font-size:11px; letter-spacing:.08em; text-transform:uppercase;
+    color:#7d8aa8; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="badge">AI avatar demo · drag = putar · pinch = zoom</div>
+<div id="err"></div>
+<div id="hud">
+  <div id="log"><b>Nyonya:</b> Halo, coba ketik sesuatu.</div>
+  <div class="row">
+    <input id="txt" placeholder="Tanya apa aja…" autocomplete="off">
+    <button id="send">Kirim</button>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.3.0/lib/three-vrm.module.min.js",
+    "@pixiv/three-vrm-animation": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3.3.0/lib/three-vrm-animation.module.min.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+
+// ---- CONFIG: ganti dua baris ini kalau pakai model & endpoint sendiri ----
+const MODEL_URL = 'model.vrm';
+const IDLE_MOTION_URL = 'motions/waiting.vrma';   // host di sebelah model, VRoid Hub nggak kasih CORS
+const CHAT_ENDPOINT = ''; // mis. 'https://vps-kamu/chat' -> {messages:[...]} balas {reply:"..."}
+const LANG = 'id-ID';
+// ------------------------------------------------------------------------
+
+const err = (m) => { const e = document.getElementById('err'); e.style.display = 'block'; e.textContent += m + '\n'; console.error(m); };
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 2.2));
+const dir = new THREE.DirectionalLight(0xffffff, 1.6); dir.position.set(1, 2, 2); scene.add(dir);
+const rim = new THREE.DirectionalLight(0x88bbff, 1.0); rim.position.set(-2, 1, -2); scene.add(rim);
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 30);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true; controls.enablePan = false;
+controls.minDistance = 1; controls.maxDistance = 8;
+controls.target.set(0, 1.15, 0);
+
+let vrm = null, mixer = null, clock = new THREE.Clock();
+let blinkT = 2 + Math.random() * 3, blinking = 0;
+let speaking = false, mouth = 0, mouthTarget = 0;
+let headSwayT = Math.random() * 10;
+
+const gltfLoader = new GLTFLoader();
+gltfLoader.register(p => new VRMLoaderPlugin(p));
+gltfLoader.register(p => new VRMAnimationLoaderPlugin(p));
+gltfLoader.load(MODEL_URL, (gltf) => {
+  vrm = gltf.userData.vrm;
+  window.__vrm = vrm;   // debug/verifikasi
+  if (vrm.meta?.metaVersion === '0') VRMUtils.rotateVRM0(vrm);   // VRM 0.x hadap -Z, dibalik
+  scene.add(vrm.scene);
+
+  // auto-fit dari tulang (Box3 pada skinned mesh sering ngaco)
+  const bonePos = (name) => {
+    const n = vrm.humanoid?.getRawBoneNode(name);
+    if (!n) return null;
+    const v = new THREE.Vector3(); n.getWorldPosition(v); return v;
+  };
+  const headW = bonePos('head'), footW = bonePos('leftFoot') || bonePos('leftToes');
+  let size, center;
+  if (headW && footW) {
+    const topY = headW.y + Math.abs(headW.y - footW.y) * 0.09;   // ruang buat rambut/ubun-ubun
+    const h = topY - footW.y;
+    size = new THREE.Vector3(h * 0.55, h, h * 0.35);
+    center = new THREE.Vector3((headW.x + footW.x) / 2, (topY + footW.y) / 2, headW.z);
+  } else {
+    const box = new THREE.Box3().setFromObject(vrm.scene);
+    size = box.getSize(new THREE.Vector3());
+    center = box.getCenter(new THREE.Vector3());
+  }
+  // fit ke area yang TIDAK ketutup HUD (portrait maupun landscape)
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const tanV = Math.tan(vFov / 2);
+  const tanH = tanV * camera.aspect;
+  const hudTop = document.getElementById('hud').getBoundingClientRect().top || innerHeight * 0.8;
+  const y1 = Math.max(16, innerHeight * 0.03);
+  const y2 = Math.max(hudTop - 14, innerHeight * 0.45);
+  const distV = (size.y * (innerHeight / 2)) / ((y2 - y1) * tanV);
+  const distH = size.x / (1.84 * tanH);
+  const dist = Math.max(distV, distH);
+  const yc = (y1 + y2) / 2;                                  // pusat karakter di layar (px)
+  const targetY = center.y + (yc - innerHeight / 2) * (dist * tanV) / (innerHeight / 2);
+  window.__fit = { sizeY: size.y, sizeX: size.x, centerY: center.y, dist, distV, distH, y1, y2, hudTop, targetY, aspect: camera.aspect };
+  camera.position.set(center.x, targetY, center.z + dist);
+  controls.target.set(center.x, targetY, center.z);
+  controls.update();
+
+
+
+  document.getElementById('badge').textContent = (vrm.meta?.name || vrm.meta?.title || 'VRM') + (vrm.meta?.authors ? ' · ' + [].concat(vrm.meta.authors).join(', ') : (vrm.meta?.author ? ' · ' + vrm.meta.author : ''));
+
+  // probe: cek framing karakter (dipakai buat verifikasi otomatis)
+  window.__probe = () => {
+    const scr = (bone) => {
+      const n = vrm.humanoid.getRawBoneNode(bone);
+      if (!n) return null;
+      const v = new THREE.Vector3(); n.getWorldPosition(v); v.project(camera);
+      return { x: (v.x * 0.5 + 0.5) * innerWidth, y: (-v.y * 0.5 + 0.5) * innerHeight };
+    };
+    const hud = document.getElementById('hud').getBoundingClientRect().top;
+    return { head: scr('head'), foot: scr('leftFoot'), hudTop: hud, w: innerWidth, h: innerHeight };
+  };
+
+  // idle motion (VRMA) supaya nggak kaku T-pose
+  if (IDLE_MOTION_URL) {
+    gltfLoader.load(IDLE_MOTION_URL, (a) => {
+      const anim = a.userData.vrmAnimations?.[0];
+      if (!anim) return err('VRMA kebaca tapi kosong');
+      mixer = new THREE.AnimationMixer(vrm.scene);
+      const clip = createVRMAnimationClip(anim, vrm);
+      mixer.clipAction(clip).play();
+      window.__mixer = mixer;
+      window.__dbg = { tracks: clip.tracks.length, names: clip.tracks.slice(0,5).map(t=>t.name), dur: clip.duration };
+    }, undefined, (e) => err('Gagal load idle motion — ' + (e?.message || e)));
+  }
+}, undefined, (e) => err('Gagal load model: ' + MODEL_URL + ' — ' + (e?.message || e)));
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ---------- animasi ----------
+function tick() {
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  if (vrm) {
+    // kedip
+    blinkT -= dt;
+    if (blinkT <= 0) { blinking = 1; blinkT = 2.5 + Math.random() * 3.5; }
+    let blinkVal = 0;
+    if (blinking > 0) { blinking -= dt * 6; blinkVal = Math.max(0, Math.sin(blinking * Math.PI)); }
+    setExpr('blink', blinkVal);
+
+    // napas + sway
+    const breathe = 1 + Math.sin(t * 1.2) * 0.006;
+    vrm.scene.scale.y = breathe;
+    headSwayT += dt;
+    const head = vrm.humanoid?.getNormalizedBoneNode('head');
+    if (head) {
+      head.rotation.y = Math.sin(headSwayT * 0.45) * 0.07;
+      head.rotation.x = Math.sin(headSwayT * 0.33) * 0.035;
+      head.rotation.z = Math.sin(headSwayT * 0.27) * 0.03;
+    }
+
+    // mulut
+    mouthTarget = speaking ? Math.max(0.12, Math.abs(Math.sin(t * 11)) * 0.85 * (0.6 + Math.random() * 0.4)) : 0;
+    mouth += (mouthTarget - mouth) * 0.25;
+    setExpr('aa', mouth);
+
+    if (mixer) mixer.update(dt);
+    vrm.update(dt);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+tick();
+
+function setExpr(name, v) {
+  try { vrm.expressionManager?.setValue(name, v); } catch (_) {}
+}
+
+// ---------- suara ----------
+let voices = [];
+function pickVoice() {
+  const list = speechSynthesis.getVoices();
+  voices = list;
+  return list.find(v => v.lang?.toLowerCase().startsWith('id')) ||
+         list.find(v => v.lang?.toLowerCase().startsWith('en')) || list[0];
+}
+speechSynthesis.onvoiceschanged = pickVoice;
+pickVoice();
+
+function speak(text) {
+  if (!('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  const v = pickVoice(); if (v) u.voice = v;
+  u.lang = v?.lang || LANG;
+  u.rate = 1.02; u.pitch = 1.08;
+  u.onstart = () => { speaking = true; };
+  u.onend = () => { speaking = false; };
+  u.onerror = () => { speaking = false; };
+  speechSynthesis.speak(u);
+}
+
+// ---------- chat ----------
+const log = document.getElementById('log');
+const txt = document.getElementById('txt');
+function addLog(who, text) {
+  const div = document.createElement('div');
+  div.innerHTML = '<b>' + who + ':</b> ';
+  div.appendChild(document.createTextNode(text));
+  log.appendChild(div); log.scrollTop = log.scrollHeight;
+}
+
+const FAKE = [
+  'Oke, aku dengar. Ceritain lebih detail dong.',
+  'Hmm, menarik. Terus gimana?',
+  'Aku catat ya. Ada lagi yang mau kamu bahas?',
+  'Boleh, aku bantu pikirkan. Mau mulai dari mana?'
+];
+
+async function ask(q) {
+  addLog('Kamu', q);
+  let reply = null;
+  if (CHAT_ENDPOINT) {
+    try {
+      const r = await fetch(CHAT_ENDPOINT, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: q }] })
+      });
+      const j = await r.json();
+      reply = j.reply || j.choices?.[0]?.message?.content || null;
+    } catch (e) { err('Chat error: ' + e.message); }
+  }
+  if (!reply) reply = FAKE[Math.floor(Math.random() * FAKE.length)];
+  addLog('Nyonya', reply);
+  speak(reply);
+}
+
+document.getElementById('send').onclick = () => {
+  const q = txt.value.trim(); if (!q) return; txt.value = ''; ask(q);
+};
+txt.addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('send').click(); });
+
+// drag/pinch sudah dihandle OrbitControls (touch-action:none di canvas)
+</script>
+</body>
+</html>
