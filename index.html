@@ -102,8 +102,9 @@ function fitCamera() {
   let sizeY, sizeX, cx, cy, cz;
   if (headW && footW) {
     const hh = Math.abs(headW.y - footW.y);
-    sizeY = hh * 1.09; sizeX = hh * 0.60;
-    cx = hipsW ? hipsW.x : (headW.x + footW.x) / 2;   // pakai pinggul: patokan tengah badan, bukan kaki
+    sizeY = hh * 1.09;
+    sizeX = hh * 0.55;                                  // cukup buat jaga-jaga di layar sempit
+    cx = hipsW ? hipsW.x : (headW.x + footW.x) / 2;     // pusat badan (pinggul) = tengah layar
     cy = (headW.y + footW.y) / 2; cz = (headW.z + footW.z) / 2;
   } else {
     const box = new THREE.Box3().setFromObject(vrm.scene);
@@ -143,6 +144,9 @@ gltfLoader.load(MODEL_URL, (gltf) => {
   setTimeout(fitCamera, 300);
   setTimeout(fitCamera, 1200);
 
+  document.getElementById('badge').style.cursor = 'pointer';
+  document.getElementById('badge').title = 'tap untuk center ulang';
+  document.getElementById('badge').onclick = () => fitCamera();
   document.getElementById('badge').textContent = (vrm.meta?.name || vrm.meta?.title || 'VRM') + (vrm.meta?.authors ? ' · ' + [].concat(vrm.meta.authors).join(', ') : (vrm.meta?.author ? ' · ' + vrm.meta.author : ''));
 
   // probe: cek framing karakter (dipakai buat verifikasi otomatis)
@@ -164,6 +168,14 @@ gltfLoader.load(MODEL_URL, (gltf) => {
       if (!anim) return err('VRMA kebaca tapi kosong');
       mixer = new THREE.AnimationMixer(vrm.scene);
       const clip = createVRMAnimationClip(anim, vrm);
+      // buang translasi horizontal dari hips → model nggak geser kiri/kanan (naik-turun tetap)
+      clip.tracks.forEach(tr => {
+        if (!/hips\.position$/.test(tr.name)) return;
+        const v = tr.values;
+        const x0 = v[0], z0 = v[2];
+        for (let i = 0; i < v.length; i += 3) { v[i] -= x0; v[i + 2] -= z0; }
+        tr.values = v;
+      });
       mixer.clipAction(clip).play();
       window.__mixer = mixer;
       window.__dbg = { tracks: clip.tracks.length, names: clip.tracks.slice(0,5).map(t=>t.name), dur: clip.duration };
