@@ -86,6 +86,50 @@ let blinkT = 2 + Math.random() * 3, blinking = 0;
 let speaking = false, mouth = 0, mouthTarget = 0;
 let headSwayT = Math.random() * 10;
 
+// ---- auto-fit: karakter di tengah area yang nggak ketutup HUD ----
+function fitCamera() {
+  if (!vrm) return;
+  const W = innerWidth, H = innerHeight;
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+
+  const bonePos = (name) => {
+    const n = vrm.humanoid?.getRawBoneNode(name);
+    if (!n) return null;
+    const v = new THREE.Vector3(); n.getWorldPosition(v); return v;
+  };
+  const headW = bonePos('head'), footW = bonePos('leftFoot') || bonePos('leftToes');
+  const hipsW = bonePos('hips');
+  let sizeY, sizeX, cx, cy, cz;
+  if (headW && footW) {
+    const hh = Math.abs(headW.y - footW.y);
+    sizeY = hh * 1.09; sizeX = hh * 0.60;
+    cx = hipsW ? hipsW.x : (headW.x + footW.x) / 2;   // pakai pinggul: patokan tengah badan, bukan kaki
+    cy = (headW.y + footW.y) / 2; cz = (headW.z + footW.z) / 2;
+  } else {
+    const box = new THREE.Box3().setFromObject(vrm.scene);
+    const s = box.getSize(new THREE.Vector3()), cc = box.getCenter(new THREE.Vector3());
+    sizeY = s.y; sizeX = s.x; cx = cc.x; cy = cc.y; cz = cc.z;
+  }
+
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const tanV = Math.tan(vFov / 2), tanH = tanV * (W / H);
+  const hudT = (() => { const r = document.getElementById('hud').getBoundingClientRect(); return r.top > 40 ? r.top : H * 0.72; })();
+  const y1 = Math.max(8, H * 0.05);
+  const y2 = Math.max(hudT - 10, H * 0.5);
+  const usable = Math.max(y2 - y1, H * 0.30);
+  const distV = (sizeY * (H / 2)) / (usable * tanV);
+  const distH = sizeX / (1.7 * tanH);
+  const dist = Math.max(distV, distH);
+  const yc = (y1 + y2) / 2;
+  const targetY = cy + (yc - H / 2) * (dist * tanV) / (H / 2);
+
+  controls.maxDistance = Math.max(50, dist * 4);
+  camera.position.set(cx, targetY, cz + dist);
+  controls.target.set(cx, targetY, cz);
+  controls.update();
+  window.__fit = { W, H, sizeY: +sizeY.toFixed(2), sizeX: +sizeX.toFixed(2), dist: +dist.toFixed(2), hudT, y1, y2, targetY: +targetY.toFixed(2) };
+}
+
 const gltfLoader = new GLTFLoader();
 gltfLoader.register(p => new VRMLoaderPlugin(p));
 gltfLoader.register(p => new VRMAnimationLoaderPlugin(p));
@@ -95,42 +139,9 @@ gltfLoader.load(MODEL_URL, (gltf) => {
   if (vrm.meta?.metaVersion === '0') VRMUtils.rotateVRM0(vrm);   // VRM 0.x hadap -Z, dibalik
   scene.add(vrm.scene);
 
-  // auto-fit dari tulang (Box3 pada skinned mesh sering ngaco)
-  const bonePos = (name) => {
-    const n = vrm.humanoid?.getRawBoneNode(name);
-    if (!n) return null;
-    const v = new THREE.Vector3(); n.getWorldPosition(v); return v;
-  };
-  const headW = bonePos('head'), footW = bonePos('leftFoot') || bonePos('leftToes');
-  let size, center;
-  if (headW && footW) {
-    const topY = headW.y + Math.abs(headW.y - footW.y) * 0.09;   // ruang buat rambut/ubun-ubun
-    const h = topY - footW.y;
-    size = new THREE.Vector3(h * 0.55, h, h * 0.35);
-    center = new THREE.Vector3((headW.x + footW.x) / 2, (topY + footW.y) / 2, headW.z);
-  } else {
-    const box = new THREE.Box3().setFromObject(vrm.scene);
-    size = box.getSize(new THREE.Vector3());
-    center = box.getCenter(new THREE.Vector3());
-  }
-  // fit ke area yang TIDAK ketutup HUD (portrait maupun landscape)
-  const vFov = THREE.MathUtils.degToRad(camera.fov);
-  const tanV = Math.tan(vFov / 2);
-  const tanH = tanV * camera.aspect;
-  const hudTop = document.getElementById('hud').getBoundingClientRect().top || innerHeight * 0.8;
-  const y1 = Math.max(16, innerHeight * 0.03);
-  const y2 = Math.max(hudTop - 14, innerHeight * 0.45);
-  const distV = (size.y * (innerHeight / 2)) / ((y2 - y1) * tanV);
-  const distH = size.x / (1.84 * tanH);
-  const dist = Math.max(distV, distH);
-  const yc = (y1 + y2) / 2;                                  // pusat karakter di layar (px)
-  const targetY = center.y + (yc - innerHeight / 2) * (dist * tanV) / (innerHeight / 2);
-  window.__fit = { sizeY: size.y, sizeX: size.x, centerY: center.y, dist, distV, distH, y1, y2, hudTop, targetY, aspect: camera.aspect };
-  camera.position.set(center.x, targetY, center.z + dist);
-  controls.target.set(center.x, targetY, center.z);
-  controls.update();
-
-
+  fitCamera();
+  setTimeout(fitCamera, 300);
+  setTimeout(fitCamera, 1200);
 
   document.getElementById('badge').textContent = (vrm.meta?.name || vrm.meta?.title || 'VRM') + (vrm.meta?.authors ? ' · ' + [].concat(vrm.meta.authors).join(', ') : (vrm.meta?.author ? ' · ' + vrm.meta.author : ''));
 
@@ -165,7 +176,12 @@ function resize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h; camera.updateProjectionMatrix();
 }
-addEventListener('resize', resize); resize();
+function refit() { resize(); if (vrm) fitCamera(); }
+let rzT = 0;
+addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(refit, 120); });
+addEventListener('orientationchange', () => setTimeout(refit, 300));
+if (window.visualViewport) visualViewport.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(refit, 120); });
+resize();
 
 // ---------- animasi ----------
 function tick() {
