@@ -63,6 +63,15 @@ const CHAT_ENDPOINT = ''; // mis. 'https://vps-kamu/chat' -> {messages:[...]} ba
 const LANG = 'id-ID';
 // ------------------------------------------------------------------------
 
+window.addEventListener('error', (e) => {
+  const el = document.getElementById('err');
+  if (el) { el.style.display = 'block'; el.textContent += 'JS: ' + (e.message || e) + '\n'; }
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const el = document.getElementById('err');
+  if (el) { el.style.display = 'block'; el.textContent += 'Promise: ' + (e.reason?.message || e.reason) + '\n'; }
+});
+
 const err = (m) => { const e = document.getElementById('err'); e.style.display = 'block'; e.textContent += m + '\n'; console.error(m); };
 
 const canvas = document.getElementById('c');
@@ -86,10 +95,12 @@ let blinkT = 2 + Math.random() * 3, blinking = 0;
 let speaking = false, mouth = 0, mouthTarget = 0;
 let headSwayT = Math.random() * 10;
 
-// ---- auto-fit: karakter di tengah area yang nggak ketutup HUD ----
+// ---- auto-fit deterministik: target = pusat model, jarak dari tinggi model ----
 function fitCamera() {
   if (!vrm) return;
-  const W = innerWidth, H = innerHeight;
+  const cv = renderer.domElement;
+  const W = cv.clientWidth || innerWidth;
+  const H = cv.clientHeight || innerHeight;
   camera.aspect = W / H; camera.updateProjectionMatrix();
 
   const bonePos = (name) => {
@@ -97,38 +108,40 @@ function fitCamera() {
     if (!n) return null;
     const v = new THREE.Vector3(); n.getWorldPosition(v); return v;
   };
-  const headW = bonePos('head'), footW = bonePos('leftFoot') || bonePos('leftToes');
-  const hipsW = bonePos('hips');
-  let sizeY, sizeX, cx, cy, cz;
-  if (headW && footW) {
-    const hh = Math.abs(headW.y - footW.y);
-    sizeY = hh * 1.09;
-    sizeX = hh * 0.55;                                  // cukup buat jaga-jaga di layar sempit
-    cx = hipsW ? hipsW.x : (headW.x + footW.x) / 2;     // pusat badan (pinggul) = tengah layar
-    cy = (headW.y + footW.y) / 2; cz = (headW.z + footW.z) / 2;
-  } else {
-    const box = new THREE.Box3().setFromObject(vrm.scene);
-    const s = box.getSize(new THREE.Vector3()), cc = box.getCenter(new THREE.Vector3());
-    sizeY = s.y; sizeX = s.x; cx = cc.x; cy = cc.y; cz = cc.z;
-  }
+  const head = bonePos('head'), lf = bonePos('leftFoot'), rf = bonePos('rightFoot'), hips = bonePos('hips');
+  if (!head || !lf) return;
 
-  const vFov = THREE.MathUtils.degToRad(camera.fov);
-  const tanV = Math.tan(vFov / 2), tanH = tanV * (W / H);
-  const hudT = (() => { const r = document.getElementById('hud').getBoundingClientRect(); return r.top > 40 ? r.top : H * 0.72; })();
-  const y1 = Math.max(8, H * 0.05);
-  const y2 = Math.max(hudT - 10, H * 0.5);
-  const usable = Math.max(y2 - y1, H * 0.30);
-  const distV = (sizeY * (H / 2)) / (usable * tanV);
-  const distH = sizeX / (1.7 * tanH);
-  const dist = Math.max(distV, distH);
+  const feetY = Math.min(lf.y, rf ? rf.y : lf.y);
+  const rawH = Math.max(0.05, head.y - feetY);
+  const modelH = rawH * 1.12;                       // ruang buat rambut/ubun-ubun
+  const cx = hips ? hips.x : head.x;
+  const cy = (head.y + feetY) / 2;
+  const cz = head.z;
+
+  const hudR = document.getElementById('hud').getBoundingClientRect();
+  const hudTop = hudR.top > 40 ? hudR.top : H * 0.72;
+  const y1 = Math.max(6, H * 0.04);
+  const y2 = Math.max(hudTop - 8, H * 0.5);
+  const usable = Math.max(y2 - y1, H * 0.3);
+
+  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const tanH = tanV * (W / H);
+
+  // jarak supaya tinggi model = `usable` px
+  let dist = (modelH * (H / 2)) / (usable * tanV);
+  // jangan sampai kepotong ke samping (lebar aman ~ 0.55 * tinggi)
+  dist = Math.max(dist, (modelH * 0.62) / (2 * tanH * 0.92));
+
+  // geser vertikal: pusat model harus jatuh di tengah area (yc), bukan tengah layar
+  const worldPerPx = (2 * dist * tanV) / H;
   const yc = (y1 + y2) / 2;
-  const targetY = cy + (yc - H / 2) * (dist * tanV) / (H / 2);
+  const shift = (H / 2 - yc) * worldPerPx;          // + = kamera naik? -> model turun
 
-  controls.maxDistance = Math.max(50, dist * 4);
-  camera.position.set(cx, targetY, cz + dist);
-  controls.target.set(cx, targetY, cz);
+  controls.maxDistance = 60;
+  controls.target.set(cx, cy - shift, cz);
+  camera.position.set(cx, cy - shift, cz + dist);
   controls.update();
-  window.__fit = { W, H, sizeY: +sizeY.toFixed(2), sizeX: +sizeX.toFixed(2), dist: +dist.toFixed(2), hudT, y1, y2, targetY: +targetY.toFixed(2) };
+  window.__fit = { W, H, hudTop, y1, y2, usable, dist: +dist.toFixed(2), shift: +shift.toFixed(3), modelH: +modelH.toFixed(2) };
 }
 
 const gltfLoader = new GLTFLoader();
@@ -158,7 +171,12 @@ gltfLoader.load(MODEL_URL, (gltf) => {
       return { x: (v.x * 0.5 + 0.5) * innerWidth, y: (-v.y * 0.5 + 0.5) * innerHeight };
     };
     const hud = document.getElementById('hud').getBoundingClientRect().top;
-    return { head: scr('head'), foot: scr('leftFoot'), hudTop: hud, w: innerWidth, h: innerHeight };
+    const pts = ['head','leftHand','rightHand','leftFoot','rightFoot'].map(scr).filter(Boolean);
+    const xs = pts.map(p=>p.x), ys = pts.map(p=>p.y);
+    return {
+      head: scr('head'), foot: scr('leftFoot'), hudTop: hud, w: innerWidth, h: innerHeight,
+      bbox: { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) }
+    };
   };
 
   // idle motion (VRMA) supaya nggak kaku T-pose
@@ -184,15 +202,18 @@ gltfLoader.load(MODEL_URL, (gltf) => {
 }, undefined, (e) => err('Gagal load model: ' + MODEL_URL + ' — ' + (e?.message || e)));
 
 function resize() {
-  const w = innerWidth, h = innerHeight;
+  const cv = renderer.domElement;
+  const w = cv.clientWidth || innerWidth, h = cv.clientHeight || innerHeight;   // ukuran canvas asli, bukan innerWidth
   renderer.setSize(w, h, false);
   camera.aspect = w / h; camera.updateProjectionMatrix();
 }
 function refit() { resize(); if (vrm) fitCamera(); }
 let rzT = 0;
-addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(refit, 120); });
-addEventListener('orientationchange', () => setTimeout(refit, 300));
-if (window.visualViewport) visualViewport.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(refit, 120); });
+const scheduleRefit = () => { clearTimeout(rzT); rzT = setTimeout(refit, 120); };
+addEventListener('resize', scheduleRefit);
+addEventListener('orientationchange', () => setTimeout(refit, 350));
+if (window.visualViewport) { visualViewport.addEventListener('resize', scheduleRefit); visualViewport.addEventListener('scroll', scheduleRefit); }
+try { new ResizeObserver(scheduleRefit).observe(renderer.domElement); } catch (_) {}
 resize();
 
 // ---------- animasi ----------
